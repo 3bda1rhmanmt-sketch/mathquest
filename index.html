@@ -801,8 +801,9 @@ const SUPABASE_CONFIG = {
   anonKey: 'sb_publishable_0rXGu_HHvQdNhMwuGVGuiQ_giBiXxrx'
 };
 
-// Which sign-in methods to show. Turn google on only after setting it up in Supabase.
-const AUTH_OPTIONS = { google: false, email: true };
+// Which sign-in methods to show.
+// Google needs one-time setup in Supabase (Authentication ← Providers ← Google) - see supabase_setup.sql notes.
+const AUTH_OPTIONS = { google: true, email: true };
 
 const cloud = {
   sb: null,
@@ -818,6 +819,7 @@ const cloud = {
   lastKnownRemote: 0,
   error: null,
   needsReconcile: false,
+  oauthReturn: false,
   sketchLens: {},
   sketchSkipped: false
 };
@@ -966,6 +968,12 @@ async function fetchCloudState(uid) {
   const remoteSavedAt = Number(row.saved_at) || parsed._savedAt || 0;
   parsed._savedAt = parsed._savedAt || remoteSavedAt;
 
+  // Sketches that exist both here and on the server are treated as already synced.
+  const remoteIds = new Set(row.sketch_ids || []);
+  (state.notes || []).forEach(n => {
+    if (n.sketchDataUrl && remoteIds.has(n.id)) cloud.sketchLens[n.id] = n.sketchDataUrl.length;
+  });
+
   // Download only the sketches this device does not already have.
   const have = new Set((state.notes || []).filter(n => n.sketchDataUrl).map(n => n.id));
   const wanted = (row.sketch_ids || []).filter(id => !have.has(id));
@@ -983,6 +991,11 @@ async function fetchCloudState(uid) {
   return { parsed, remoteSavedAt };
 }
 
+function hasUnsyncedSketches() {
+  return (state.notes || []).some(n =>
+    n.sketchDataUrl && n.sketchDataUrl.length <= 2000000 && cloud.sketchLens[n.id] !== n.sketchDataUrl.length);
+}
+
 function stateFingerprint(s) {
   return JSON.stringify(s, (k, v) => (k === '_savedAt' || k === 'sketchDataUrl' || k === 'activeTab' || k === 'reminderSettings') ? undefined : v);
 }
@@ -996,6 +1009,7 @@ async function reconcileWithCloud(opts = {}) {
   try {
     const remote = await fetchCloudState(uid);   // awaits happen BEFORE we touch state
     const beforePrint = stateFingerprint(state);
+    const remotePrint = remote ? stateFingerprint(normalizeState(remote.parsed)) : null;
 
     if (state._uid && state._uid !== uid) {
       // Local data belongs to another Google account: keep a local backup, switch to this account's data
@@ -1016,7 +1030,15 @@ async function reconcileWithCloud(opts = {}) {
 
     cloud.needsReconcile = false;
     cloud.syncing = false;
-    await pushToCloud();
+    if (cloud.oauthReturn) {
+      cloud.oauthReturn = false;
+      openToast('أهلاً ' + ((cloud.user.displayName || '').split(' ')[0] || '') + '! تقدمك محفوظ في حسابك ☁️🌸', 'pink');
+    }
+    // Only write to the server when something actually differs (prevents devices from
+    // endlessly re-saving the same data every time a tab regains focus).
+    const alreadyInSync = remote && !cloud.dirty && stateFingerprint(state) === remotePrint && !hasUnsyncedSketches();
+    if (alreadyInSync) cloud.lastSyncAt = Date.now();
+    else await pushToCloud();
   } catch (e) {
     console.warn('Cloud reconcile failed', e);
     cloud.error = e;
@@ -1106,8 +1128,17 @@ function authErrorMessage(e) {
   return 'تعذر تسجيل الدخول' + (msg ? ' (' + msg + ')' : '');
 }
 
+// Google refuses OAuth inside embedded in-app browsers (Facebook, Instagram, Messenger, WebViews...).
+function isInAppBrowser() {
+  return /FBAN|FBAV|FB_IAB|Instagram|Messenger|Snapchat|TikTok|musical_ly|Twitter|MicroMessenger|; wv\)/i.test(navigator.userAgent || '');
+}
+
 async function signInWithGoogle() {
   if (!cloudConfigured()) { openAccountModal(); return; }
+  if (isInAppBrowser()) {
+    openToast('جوجل لا يسمح بالدخول من داخل متصفح التطبيقات (فيسبوك/ماسنجر/إنستجرام). افتح الرابط في Chrome أو Safari، أو سجّل بالإيميل.', 'rose');
+    return;
+  }
   if (!/^https?:$/.test(location.protocol)) {
     openToast('تسجيل الدخول بجوجل لا يعمل من ملف محلي. ارفع الموقع على رابط (مثل Netlify أو GitHub Pages) ثم افتحه منه.', 'rose');
     return;
@@ -1251,6 +1282,16 @@ function initCloud() {
     return;
   }
   try {
+    const qp = new URLSearchParams(location.search + '&' + location.hash.replace(/^#/, ''));
+    if (qp.get('error') || qp.get('error_description')) {
+      const denied = /access_denied/i.test(qp.get('error') || '') || /denied|cancel/i.test(qp.get('error_description') || '');
+      setTimeout(() => openToast(denied ? 'تم إلغاء تسجيل الدخول.' : 'تعذر إتمام تسجيل الدخول بجوجل، حاول مرة أخرى.', 'rose'), 600);
+      try { history.replaceState(null, '', location.pathname); } catch (e) {}
+    } else if ((qp.has('code') || qp.has('access_token')) && qp.get('type') !== 'recovery') {
+      cloud.oauthReturn = true;
+    }
+  } catch (e) {}
+  try {
     cloud.sb = supabase.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey, {
       auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
     });
@@ -1347,6 +1388,7 @@ function openAccountModal() {
         <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.9 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.3l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.6 5.9c4.4-4.1 7-10.1 7-17.6z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.1C.9 16.5 0 20.1 0 24s.9 7.5 2.6 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.6-5.9c-2.1 1.4-4.9 2.3-8.3 2.3-6.3 0-11.6-4.1-13.5-9.9l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>
         تسجيل الدخول بحساب Google
       </button>
+      ${isInAppBrowser() ? '<div class="text-[11px] text-rose-600 leading-relaxed">أنت داخل متصفح تطبيق (فيسبوك/ماسنجر..)، جوجل لن يسمح بالدخول من هنا. افتح الرابط في Chrome/Safari أو استخدم الإيميل.</div>' : ''}
       ${AUTH_OPTIONS.email ? '<div class="text-[11px] text-pink-700/70">— أو —</div>' : ''}` : '';
     const emailForm = AUTH_OPTIONS.email ? `
       <div class="space-y-2 text-right">
